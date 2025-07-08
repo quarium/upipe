@@ -70,6 +70,11 @@ multicatudp-src = multicatudp.c
 multicatudp-deps = upipe_fsink
 multicatudp-libs = libupipe libupipe_modules libupipe_pthread libupump_ev
 
+noinst-targets += netint-test
+netint-test-src = netint-test.c
+netint-test-libs = libupipe libupipe_modules libupipe_av libupipe_filters \
+                   libupipe_swscale libupipe_swresample libupipe_pthread libupump_ev
+
 noinst-targets += pcap
 pcap-src = pcap.c
 pcap-libs = libupipe libupipe_modules libupipe_pcap libupump_ev

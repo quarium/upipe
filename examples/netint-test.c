@@ -54,8 +54,6 @@
 #include <unistd.h>
 #include <getopt.h>
 
-
-
 enum common_type {
     COMMON_TYPE_SOURCE,
     COMMON_TYPE_ENCODER,
@@ -78,6 +76,9 @@ struct source {
     unsigned width;
     unsigned height;
     struct urational fps;
+    bool progressive;
+    bool overscan;
+    bool hwupload;
 };
 
 UBASE_FROM_TO(source, common, common, common)
@@ -126,6 +127,7 @@ UBASE_FROM_TO(encoder, uchain, uchain, common.uchain);
 #define VIDEO_LATENCY           (UCLOCK_FREQ / 3)
 #define XFER_QUEUE              255
 
+static struct uclock *uclock = NULL;
 static struct udict_mgr *udict_mgr = NULL;
 static struct uref_mgr *uref_mgr = NULL;
 static struct uprobe *uprobe_main = NULL;
@@ -134,13 +136,6 @@ static struct uchain items = { &items, &items };
 
 static unsigned change_count = 0;
 static unsigned current_count = 0;
-static unsigned width = 1920;
-static unsigned height = 1080;
-static bool progressive = true;
-static bool overscan = false;
-static struct urational fps = {25, 1};
-static const struct uref_pic_flow_format *format =
-    &uref_pic_flow_format_yuv420p;
 
 static const char *codec_name = "h264_ni_quadra_enc";
 static const char *hw_type = "ni_quadra";
@@ -351,17 +346,17 @@ static struct upipe *source_build(struct source *config)
 
     struct uref *flow_def_source = uref_void_flow_alloc_def(uref_mgr);
     assert(flow_def_source);
-    uref_clock_set_duration(flow_def_source, fps.den * UCLOCK_FREQ / fps.num);
+    uref_clock_set_duration(flow_def_source,
+                            config->fps.den * UCLOCK_FREQ / config->fps.num);
 
     struct uref *flow_def_video =
         uref_pic_flow_alloc_format(uref_mgr, config->format);
     assert(flow_def_video);
     uref_pic_flow_set_vsize(flow_def_video, config->height);
     uref_pic_flow_set_hsize(flow_def_video, config->width);
-    uref_pic_flow_set_fps(flow_def_video, fps);
-    if (progressive)
-        uref_pic_set_progressive(flow_def_video);
-    uref_pic_flow_set_overscan(flow_def_video, overscan);
+    uref_pic_flow_set_fps(flow_def_video, config->fps);
+    uref_pic_set_progressive(flow_def_video, config->progressive);
+    uref_pic_flow_set_overscan(flow_def_video, config->overscan);
 
     uprobe_throw(config->common.uprobe, NULL, UPROBE_FREEZE_UPUMP_MGR);
 
@@ -383,6 +378,19 @@ static struct upipe *source_build(struct source *config)
     upipe_mgr_release(upipe_vblk_mgr);
     assert(vblk);
 
+    struct upipe *avfilt = NULL;
+    if (config->hwupload) {
+        struct upipe_mgr *upipe_avfilt_mgr = upipe_avfilt_mgr_alloc();
+        struct upipe *avfilt =
+            upipe_void_alloc(upipe_avfilt_mgr,
+                             uprobe_pfx_alloc(uprobe_use(config->common.uprobe),
+                                              UPROBE_LOG_VERBOSE, "hwupload"));
+        upipe_mgr_release(upipe_avfilt_mgr);
+        assert(avfilt);
+        upipe_avfilt_set_hw_config(avfilt, "ni_quadra", hw_device);
+        upipe_avfilt_set_filters_desc(avfilt, "hwupload");
+    }
+
     struct upipe_mgr *upipe_probe_uref_mgr = upipe_probe_uref_mgr_alloc();
     struct upipe *probe_uref = upipe_void_alloc(
         upipe_probe_uref_mgr,
@@ -400,10 +408,16 @@ static struct upipe *source_build(struct source *config)
     assert(null);
 
     upipe_set_output(source, vblk);
-    upipe_set_output(vblk, probe_uref);
+    if (avfilt) {
+        upipe_set_output(vblk, avfilt);
+        upipe_set_output(avfilt, probe_uref);
+    }
+    else
+        upipe_set_output(vblk, probe_uref);
     upipe_set_output(probe_uref, null);
     upipe_release(vblk);
     upipe_release(null);
+    upipe_release(avfilt);
     upipe_release(probe_uref);
 
     uprobe_throw(config->common.uprobe, NULL, UPROBE_THAW_UPUMP_MGR);
@@ -453,8 +467,7 @@ static struct upipe *encoder_build_ffmt(struct encoder *config)
     uref_pic_flow_set_vsize(flow_def_filter, config->height);
     uref_pic_flow_set_hsize(flow_def_filter, config->width);
     uref_pic_flow_set_fps(flow_def_filter, config->fps);
-    if (config->deinterlace)
-        uref_pic_set_progressive(flow_def_filter);
+    uref_pic_set_progressive(flow_def_filter, config->deinterlace);
     uref_pic_flow_set_overscan(flow_def_filter, config->overscan);
 
     struct upipe_mgr *avfilt_mgr = upipe_avfilt_mgr_alloc();
@@ -593,7 +606,6 @@ static struct upipe *encoder_build_encoder(struct encoder *config)
 
     uprobe_throw(config->common.uprobe, NULL, UPROBE_THAW_UPUMP_MGR);
 
-
     if (threaded) {
         struct upipe_mgr *xfer = xfer_alloc("enc.%s", config->common.name);
         assert(xfer);
@@ -618,6 +630,56 @@ static struct upipe *encoder_build_encoder(struct encoder *config)
     return upipe;
 }
 
+static int catch_encoder(struct uprobe *uprobe, struct upipe *upipe, int event,
+                         va_list args)
+{
+    struct uref *uref = NULL;
+    struct upump **upump_p = NULL;
+    bool *drop_p = NULL;
+
+    if (uprobe_probe_uref_check(event, args, &uref, &upump_p, &drop_p)) {
+        uint64_t pts = UINT64_MAX;
+        uref_clock_get_pts_prog(uref, &pts);
+        uint64_t now = uclock_now(uclock);
+        if (pts < now) {
+            uint64_t late = now - pts;
+            static uint64_t last_late = 0;
+            if (late > last_late) {
+                upipe_warn_va(upipe, "get uref -%.2f ms",
+                              late * 1000. / UCLOCK_FREQ);
+                last_late = late;
+            }
+        }
+    }
+    return uprobe_throw_next(uprobe, upipe, event, args);
+}
+
+static struct upipe *encoder_build_probe(struct encoder *config)
+{
+    assert(config);
+
+    struct upipe_mgr *upipe_probe_uref_mgr = upipe_probe_uref_mgr_alloc();
+    struct upipe *probe_uref = upipe_void_alloc(
+        upipe_probe_uref_mgr,
+        uprobe_pfx_alloc(
+            uprobe_alloc(catch_encoder, uprobe_use(config->common.uprobe)),
+            UPROBE_LOG_VERBOSE, "probe"));
+    upipe_mgr_release(upipe_probe_uref_mgr);
+    assert(probe_uref);
+
+    struct upipe_mgr *upipe_null_mgr = upipe_null_mgr_alloc();
+    struct upipe *null = upipe_void_alloc(
+        upipe_null_mgr, uprobe_pfx_alloc(uprobe_use(config->common.uprobe),
+                                         UPROBE_LOG_VERBOSE, "null"));
+    upipe_mgr_release(upipe_null_mgr);
+    assert(null);
+
+    upipe_set_output(probe_uref, null);
+    upipe_release(null);
+
+    return probe_uref;
+}
+
 static struct upipe *encoder_build(struct encoder *config)
 {
     uprobe_throw(config->common.uprobe, NULL, UPROBE_FREEZE_UPUMP_MGR);
@@ -628,7 +690,12 @@ static struct upipe *encoder_build(struct encoder *config)
     struct upipe *enc = encoder_build_encoder(config);
     assert(enc);
 
+    struct upipe *probe = encoder_build_probe(config);
+    assert(probe);
+
     upipe_set_output(ffmt, enc);
+    upipe_set_output(enc, probe);
+    upipe_release(probe);
     upipe_release(enc);
 
     uprobe_throw(config->common.uprobe, NULL, UPROBE_THAW_UPUMP_MGR);
@@ -782,9 +849,10 @@ enum netint_option {
     OPTION_CHANGE = 'c',
     OPTION_THREAD = 't',
     OPTION_FPS = 'r',
-    OPTION_WIDTH = 'w',
-    OPTION_HEIGHT = 'h',
+    OPTION_WIDTH = 'W',
+    OPTION_HEIGHT = 'H',
     OPTION_FORMAT = 'f',
+    OPTION_HWUPLOAD = 'U',
 };
 
 static struct option options[] = {
@@ -802,6 +870,7 @@ static struct option options[] = {
     { "width",          required_argument,  NULL,   OPTION_WIDTH },
     { "height",         required_argument,  NULL,   OPTION_HEIGHT },
     { "format",         required_argument,  NULL,   OPTION_FORMAT },
+    { "hwupload",       required_argument,  NULL,   OPTION_HWUPLOAD },
     { NULL, 0, NULL, 0}
 };
 
@@ -824,12 +893,18 @@ static void usage(const char *name)
             "-r fps: set frame rate\n"
             "-w width: set the width (default: 1920)\n"
             "-h height: set the height (default: 1080)\n"
-            "-f format: set the format (default: yuv420p)\n",
+            "-f format: set the format (default: yuv420p)\n"
+            "-u: source upload to hw\n",
             name);
 }
 
 int main(int argc, char *argv[])
 {
+    const struct uref_pic_flow_format *format = &uref_pic_flow_format_yuv420p;
+    unsigned width = 1920;
+    unsigned height = 1080;
+    struct urational fps = {25, 1};
+    bool hwupload = false;
     struct source *current_source = NULL;
     struct encoder *current_encoder = NULL;
 
@@ -842,6 +917,12 @@ int main(int argc, char *argv[])
                 optstring[j++] = ':';
         }
     }
+
+    struct upump_mgr *upump_mgr = upump_ev_mgr_alloc_default(0, 0);
+    struct umem_mgr *umem_mgr = umem_alloc_mgr_alloc();
+    udict_mgr = udict_inline_mgr_alloc(0, umem_mgr, -1, -1);
+    uref_mgr = uref_std_mgr_alloc(0, udict_mgr, 0);
+    uclock = uclock_std_alloc(0);
 
     int c;
     while ((c = getopt_long(argc, argv, optstring, options, NULL)) != -1) {
@@ -862,6 +943,9 @@ int main(int argc, char *argv[])
                 current_source->width = width;
                 current_source->height = height;
                 current_source->fps = fps;
+                current_source->progressive = true;
+                current_source->overscan = false;
+                current_source->hwupload = hwupload;
                 break;
 
             case OPTION_ENCODER:
@@ -900,6 +984,17 @@ int main(int argc, char *argv[])
                 fps.num = atoi(optarg);
                 break;
 
+            case OPTION_HWUPLOAD:
+                if (!strcasecmp(optarg, "true") || !strcasecmp(optarg, "yes") || !strcmp(optarg, "1"))
+                    hwupload = true;
+                else if (!strcasecmp(optarg, "false") || !strcasecmp(optarg, "no") || !strcmp(optarg, "0"))
+                    hwupload = false;
+                else {
+                    fprintf(stderr, "invalid boolean %s\n", optarg);
+                    exit(-1);
+                }
+                break;
+
             default:
                 usage(argv[0]);
                 exit(EXIT_FAILURE);
@@ -909,12 +1004,6 @@ int main(int argc, char *argv[])
 
     if (optind < argc)
         hw_device = argv[optind];
-
-    struct upump_mgr *upump_mgr = upump_ev_mgr_alloc_default(0, 0);
-    struct umem_mgr *umem_mgr = umem_alloc_mgr_alloc();
-    udict_mgr = udict_inline_mgr_alloc(0, umem_mgr, -1, -1);
-    uref_mgr = uref_std_mgr_alloc(0, udict_mgr, 0);
-    struct uclock *uclock = uclock_std_alloc(0);
 
     /* create root probe */
     struct uprobe *uprobe = NULL;
