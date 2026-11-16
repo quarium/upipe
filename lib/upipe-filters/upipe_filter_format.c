@@ -767,7 +767,13 @@ static int upipe_ffmt_build(struct upipe *upipe, struct uref *flow_def,
         }
 
         if (config.need_deint) {
-            if (use_avfilter)
+            if (ffmt_mgr->deint_mgr &&
+                ffmt_mgr->deint_mgr->signature != UPIPE_FILTER_BLEND_SIGNATURE)
+            {
+                use_deint = true;
+                config.need_deint = false;
+            }
+            else if (use_avfilter)
                 use_deint = false;
             else if (ffmt_mgr->deint_mgr)
                 use_deint = true;
