@@ -652,6 +652,7 @@ static int upipe_x264_open(struct upipe *upipe, struct uref *uref)
  */
 static void upipe_x264_close(struct upipe *upipe)
 {
+    upipe_notice(upipe, "closing encoder !!");
     struct upipe_x264 *upipe_x264 = upipe_x264_from_upipe(upipe);
     if (upipe_x264->encoder) {
         while(x264_encoder_delayed_frames(upipe_x264->encoder)) {
@@ -661,6 +662,8 @@ static void upipe_x264_close(struct upipe *upipe)
         upipe_notice(upipe, "closing encoder");
         x264_encoder_close(upipe_x264->encoder);
         upipe_x264->encoder = NULL;
+    } else {
+        upipe_warn(upipe, "no encoder to close");
     }
 }
 
@@ -1003,8 +1006,10 @@ static bool upipe_x264_handle(struct upipe *upipe, struct uref *uref,
     }
 
     if (unlikely(ret < 0)) {
-        upipe_warn(upipe, "Error encoding frame");
+        upipe_err(upipe, "Error encoding frame !!");
         uref_free(uref);
+        x264_encoder_close(upipe_x264->encoder);
+        upipe_x264->encoder = NULL;
         return true;
     } else if (unlikely(ret == 0)) {
         upipe_verbose(upipe, "No nal units returned");
